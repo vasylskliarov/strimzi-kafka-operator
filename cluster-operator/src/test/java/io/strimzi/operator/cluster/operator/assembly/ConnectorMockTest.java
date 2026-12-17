@@ -54,6 +54,7 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.WorkerExecutor;
 import io.vertx.core.json.JsonObject;
+import io.vertx.core.shareddata.Lock;
 import io.vertx.junit5.Checkpoint;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -2698,6 +2699,24 @@ public class ConnectorMockTest {
         assertThat(connectorConfig.getValue().containsKey("connector.plugin.version"), is(false));
     }
 
+    private void requestStateAfterFailure(String connectName, String connectorName, ConnectorState state) {
+        // Keep the connector watch from writing status between the simulated failure and the spec edit.
+        String lockName = kafkaConnectOperator.getLockName(namespace, connectName);
+        Lock lock = vertx.sharedData().getLockWithTimeout(lockName, AbstractOperator.LOCK_TIMEOUT_MS).await();
+        try {
+            String connectorKey = key(KafkaConnectResources.qualifiedServiceName(connectName, namespace), connectorName);
+            connectors.put(connectorKey, new ConnectorStatus("FAILED", connectors.get(connectorKey).config));
+
+            Crds.kafkaConnectorOperation(client).inNamespace(namespace).withName(connectorName).edit(connector -> new KafkaConnectorBuilder(connector)
+                    .editSpec()
+                    .withState(state)
+                    .endSpec()
+                    .build());
+        } finally {
+            lock.release();
+        }
+    }
+
     /** Create connect, create connector, simulate FAILED state, stop connector */
     @Test
     public void testConnectorFailedToStopped() {
@@ -2737,15 +2756,7 @@ public class ConnectorMockTest {
         waitForConnectorReady(connectorName);
         waitForConnectorState(connectorName, "RUNNING");
 
-        // Simulate connector going into FAILED state by updating the connectors map directly
-        String host = KafkaConnectResources.qualifiedServiceName(connectName, namespace);
-        connectors.put(key(host, connectorName), new ConnectorStatus("FAILED", connectors.get(key(host, connectorName)).config));
-
-        Crds.kafkaConnectorOperation(client).inNamespace(namespace).withName(connectorName).edit(spec -> new KafkaConnectorBuilder(spec)
-                .editSpec()
-                .withState(ConnectorState.STOPPED)
-                .endSpec()
-                .build());
+        requestStateAfterFailure(connectName, connectorName, ConnectorState.STOPPED);
 
         waitForConnectorState(connectorName, "STOPPED");
 
@@ -2796,15 +2807,7 @@ public class ConnectorMockTest {
         waitForConnectorReady(connectorName);
         waitForConnectorState(connectorName, "RUNNING");
 
-        // Simulate connector entering FAILED state
-        String host = KafkaConnectResources.qualifiedServiceName(connectName, namespace);
-        connectors.put(key(host, connectorName), new ConnectorStatus("FAILED", connectors.get(key(host, connectorName)).config));
-
-        Crds.kafkaConnectorOperation(client).inNamespace(namespace).withName(connectorName).edit(spec -> new KafkaConnectorBuilder(spec)
-                .editSpec()
-                .withState(ConnectorState.PAUSED)
-                .endSpec()
-                .build());
+        requestStateAfterFailure(connectName, connectorName, ConnectorState.PAUSED);
 
         waitForConnectorNotReady(connectorName, "NoStackTraceThrowable",
                 "Connector " + connectorName + " cannot be paused since it is in failed state.");
